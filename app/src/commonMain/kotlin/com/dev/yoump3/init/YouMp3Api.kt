@@ -3,16 +3,25 @@ package com.dev.yoump3.init
 import com.dev.yoump3.error.AppError
 import com.dev.yoump3.error.AppErrorCatalog
 import com.dev.yoump3.error.AppErrorKind
+import com.dev.yoump3.services.AUDIO_STREAM_CHUNK_BYTES
+import com.dev.yoump3.services.createAudioTempFile
+import com.dev.yoump3.services.decodeBase64
+import com.dev.yoump3.services.deleteAudioFile
+import com.dev.yoump3.services.openAudioSink
 import io.ktor.client.*
 import io.ktor.client.call.body
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import io.ktor.utils.io.readAvailable
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -45,15 +54,19 @@ data class AudioSearchRequest(
 )
 
 /**
- * Extracción correcta. El tipo codifica la garantía: si este método devuelve, hay audio. Un
- * `success: true` sin `audioBase64` es una violación de contrato del backend y se convierte en
- * [AppErrorKind.UNEXPECTED_SERVER_ERROR], no en un resultado vacío que el ViewModel deba detectar.
+ * Extracción correcta. El tipo codifica la garantía: si este método devuelve, hay audio.
+ *
+ * [filePath] es la forma preferida: el MP3 ya está en disco y no ha pasado por el heap. `audioBase64`
+ * se mantiene solo para el endpoint legado ([extractAudio]) durante la migración.
  */
 data class ExtractedAudioResponse(
     val videoTitle: String?,
     val fileName: String?,
     val contentType: String?,
-    val audioBase64: String
+    val audioBase64: String? = null,
+    val filePath: String? = null,
+    val sizeBytes: Long? = null,
+    val fromCache: Boolean = false
 )
 
 @Serializable
@@ -218,6 +231,103 @@ class YouMp3Api(
     }
 
     /**
+     * Endpoint binario de Fase 2. Escribe el MP3 directamente en `cacheDir` a trozos de 64 KiB, de
+     * modo que el pico de heap ya no incluye la cadena base64 ni su copia decodificada.
+     *
+     * Si el backend todavía no tiene desplegado este endpoint responde 404; en ese caso se usa el
+     * endpoint base64 anterior para que la app siga funcionando durante la migración.
+     */
+    suspend fun extractAudioBinary(
+        videoName: String,
+        videoId: String? = null,
+        dataUsageConsent: Boolean? = null
+    ): ExtractedAudioResponse {
+        val response = client.post(endpoint("/api/audios/extract/binary")) {
+            contentType(ContentType.Application.Json)
+            setBody(AudioExtractionRequest(videoName, videoId, dataUsageConsent))
+        }
+        if (response.status == HttpStatusCode.NotFound) {
+            return extractAudio(videoName, videoId, dataUsageConsent)
+        }
+        response.requireSuccess()
+
+        val declaredSize = (response.headers["X-Audio-Size-Bytes"] ?: response.headers[HttpHeaders.ContentLength])
+            ?.toLongOrNull()
+        if (declaredSize != null && declaredSize > MAX_DECODED_AUDIO_BYTES) {
+            throw tooLarge(response.status.value)
+        }
+
+        val title = response.headers["X-Video-Title"]?.let { encoded ->
+            runCatching { decodeBase64(encoded).decodeToString() }.getOrNull()
+        }
+        val contentType = response.headers["X-Audio-Format"]?.takeIf { it.isNotBlank() }
+            ?: response.headers[HttpHeaders.ContentType]?.substringBefore(';')
+        val fromCache = response.headers["X-Cache-Status"]?.equals("HIT", ignoreCase = true) == true
+
+        val path = createAudioTempFile()
+        val written = try {
+            // `readAvailable` suspende sin problema desde IO, y así las escrituras de 64 KiB no
+            // corren en el hilo principal mientras la pantalla sigue composeando.
+            withContext(Dispatchers.IO) { streamAudio(response, path) }
+        } catch (e: CancellationException) {
+            deleteAudioFile(path)
+            throw e
+        } catch (e: Exception) {
+            deleteAudioFile(path)
+            throw e
+        }
+        if (written == 0L) {
+            deleteAudioFile(path)
+            throw ApiException(
+                AppError(
+                    kind = AppErrorKind.UNEXPECTED_SERVER_ERROR,
+                    statusCode = response.status.value,
+                    backendMessage = null
+                )
+            )
+        }
+
+        return ExtractedAudioResponse(
+            videoTitle = title,
+            fileName = "${title?.takeIf { it.isNotBlank() } ?: "audio"}.mp3",
+            contentType = contentType,
+            filePath = path,
+            sizeBytes = written,
+            fromCache = fromCache
+        )
+    }
+
+    /** Copia el cuerpo de la respuesta a disco sin reservar el audio completo en memoria. */
+    private suspend fun streamAudio(response: HttpResponse, path: String): Long {
+        val channel = response.bodyAsChannel()
+        val sink = openAudioSink(path)
+        val buffer = ByteArray(AUDIO_STREAM_CHUNK_BYTES)
+        var total = 0L
+        try {
+            while (true) {
+                val read = channel.readAvailable(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                total += read.toLong()
+                if (total > MAX_DECODED_AUDIO_BYTES) throw tooLarge(response.status.value)
+                sink.write(buffer, read)
+            }
+            sink.close()
+            return total
+        } catch (e: CancellationException) {
+            sink.close()
+            throw e
+        } catch (e: Exception) {
+            sink.close()
+            throw e
+        }
+    }
+
+    private fun tooLarge(statusCode: Int) = ApiException(
+        AppError(AppErrorKind.AUDIO_TOO_LARGE, statusCode, null)
+    )
+
+    /**
      * Corta la respuesta **antes** de decodificarla.
      *
      * El audio viaja dentro del cuerpo JSON como cadena de base64, y el pico real es de varias
@@ -299,11 +409,9 @@ class YouMp3Api(
          *
          * Ojo al precio: el pico transitorio de esa extracción es de ~117 MB (32 MB de `ByteArray`
          * más dos cadenas de 42,7 M caracteres, a 1 byte por carácter con las cadenas compactas de
-         * ART) y de ~203 MB si el runtime los ensancha a UTF-16. Ese pico no lo baja este cliente:
-         * viene de que el audio viaje dentro del JSON. La única forma de eliminarlo es que el
-         * backend sirva el MP3 como binario, porque entonces se puede escribir en `cacheDir` sin
-         * pasar por el heap. Para el dispositivo, ese endpoint es lo que hay que hacer antes que
-         * subir este número.
+         * ART) y de ~203 MB si el runtime los ensancha a UTF-16. Ese pico solo desaparece con
+         * [extractAudioBinary], que escribe el MP3 en `cacheDir` a trozos. Este tope se mantiene
+         * para el endpoint legado y como límite de descarga del nuevo.
          */
         const val MAX_DECODED_AUDIO_BYTES = 32L * 1024 * 1024
     }

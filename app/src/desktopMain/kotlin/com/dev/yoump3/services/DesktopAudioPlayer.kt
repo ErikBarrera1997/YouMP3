@@ -1,6 +1,7 @@
 package com.dev.yoump3.services
 
 import java.io.ByteArrayInputStream
+import java.io.File
 import javax.sound.sampled.AudioSystem
 
 class DesktopAudioPlayer : AudioPlayer {
@@ -17,7 +18,12 @@ class DesktopAudioPlayer : AudioPlayer {
 
         release()
 
-        val stream = AudioSystem.getAudioInputStream(ByteArrayInputStream(audio.bytes))
+        val path = audio.filePath
+        val stream = if (path != null) {
+            AudioSystem.getAudioInputStream(File(path))
+        } else {
+            AudioSystem.getAudioInputStream(ByteArrayInputStream(audio.bytes ?: error("La extracción no contiene audio.")))
+        }
         val loaded = AudioSystem.getClip()
         loaded.open(stream)
         loaded.addLineListener { lineEvent ->

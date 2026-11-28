@@ -18,7 +18,6 @@ import com.dev.yoump3.services.AudioPlayer
 import com.dev.yoump3.services.AudioSaver
 import com.dev.yoump3.services.ExtractedAudio
 import com.dev.yoump3.services.ExtractionNotifier
-import com.dev.yoump3.services.decodeBase64
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
@@ -69,8 +68,7 @@ class SongInputViewModel(
 
     /**
      * Extracción terminada con sus metadatos. Existe para que [extractAndDecode] pueda devolver
-     * todo de golpe y dejar de vivir en su marco la respuesta del backend, que lleva la cadena de
-     * base64.
+     * todo de golpe sin mantener vivo el objeto `HttpResponse` del backend.
      */
     private class ExtractionOutcome(
         val audio: ExtractedAudio,
@@ -119,9 +117,8 @@ class SongInputViewModel(
      *
      * Con la música en marcha no se toca nada: hay otro servicio en primer plano sosteniendo el
      * proceso a propósito. Si ya hay una extracción terminada y sin reproducir, se suelta para no
-     * conservar el buffer decodificado mientras la app no se usa. La descarga se respeta aunque no
-     * haya reproducción: está escribiendo ese mismo buffer a disco y limpiarlo a mitad corrompería
-     * el archivo.
+     * conservar el archivo temporal mientras la app no se usa. La descarga se respeta aunque no
+     * haya reproducción: está copiando ese mismo archivo y borrarlo a mitad corrompería la copia.
      */
     private fun onAppBackgrounded() {
         if (audioPlayer.state.isPlaying) return
@@ -296,9 +293,9 @@ class SongInputViewModel(
         extractionNotifier.start(title) { onCancelExtraction() }
 
         extractionJob = viewModelScope.launch {
-            // El buffer decodificado todavía no es del ViewModel: solo pasa a serlo después de que
-            // `load` lo acepte. `wipe` en el `finally` cubre ese hueco, para que un fallo de
-            // reproducción no deje el MP3 en el heap hasta que pase el recolector.
+            // El archivo descargado todavía no es del ViewModel: solo pasa a serlo cuando `load`
+            // lo acepta. `wipe` en el `finally` cubre ese hueco, para que un fallo de reproducción
+            // no deje el MP3 en cacheDir hasta que se salga de la pantalla.
             var audio: ExtractedAudio? = null
             var success = false
             try {
@@ -345,20 +342,26 @@ class SongInputViewModel(
     }
 
     /**
-     * Extrae y decodifica en un ámbito propio para que la cadena de base64 quede fuera de alcance en
-     * cuanto existe el `ByteArray`. Devolverla desde aquí es lo que permite que el recolector la
-     * libere antes de que `load` reserve el archivo temporal y el `MediaPlayer`: si la respuesta
-     * viviera en el ámbito de [runExtraction], sus varias veces el tamaño del audio se sumarían al
-     * pico del `load` en lugar de solaparse solo con la decodificación.
+     * Descarga el MP3 en un ámbito propio para que el `HttpResponse` quede fuera de alcance en
+     * cuanto existe el archivo. Con el endpoint binario el audio nunca se decodifica en memoria:
+     * [ExtractedAudio] solo conserva la ruta y el reproductor la abre desde disco.
      */
     private suspend fun extractAndDecode(videoId: String, title: String): ExtractionOutcome {
-        val response = api.extractAudio(
+        val response = api.extractAudioBinary(
             videoName = state.lastSearchQuery,
             videoId = videoId,
             dataUsageConsent = appPreferences.getDataUsageConsent()
         )
+        val path = response.filePath?.takeIf { it.isNotBlank() }
+            ?: throw ApiException(
+                AppError(
+                    kind = AppErrorKind.UNEXPECTED_SERVER_ERROR,
+                    statusCode = null,
+                    backendMessage = null
+                )
+            )
         return ExtractionOutcome(
-            audio = ExtractedAudio(decodeBase64(response.audioBase64)),
+            audio = ExtractedAudio.fromFile(path, response.sizeBytes ?: 0L),
             title = response.videoTitle ?: title,
             format = resolveFormat(response.contentType, response.fileName)
         )
@@ -468,7 +471,7 @@ class SongInputViewModel(
 
         viewModelScope.launch {
             try {
-                val path = audioSaver.save(fileName, "audio/mpeg", audio.bytes)
+                val path = audioSaver.save(fileName, "audio/mpeg", audio)
                 audioPlayer.stop()
                 purgeExtractedAudio()
                 state = state.copy(

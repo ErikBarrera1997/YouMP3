@@ -16,7 +16,6 @@ import java.io.FileOutputStream
 class AndroidAudioPlayer : AudioPlayer {
 
     companion object {
-        private const val PREVIEW_PREFIX = "yoump3_preview"
         private const val PREVIEW_SUFFIX = ".mp3"
         private const val POLLING_JOIN_TIMEOUT_MS = 500L
 
@@ -33,7 +32,7 @@ class AndroidAudioPlayer : AudioPlayer {
          */
         fun sweepStalePreviews(context: Context) {
             val stale = context.cacheDir.listFiles()
-                ?.filter { it.isFile && it.name.startsWith(PREVIEW_PREFIX) }
+                ?.filter { it.isFile && it.name.startsWith(AUDIO_TEMP_PREFIX) }
                 ?: return
             stale.forEach { it.delete() }
         }
@@ -65,18 +64,26 @@ class AndroidAudioPlayer : AudioPlayer {
         instance = this
         activeTitle = title
 
-        val file = File.createTempFile(PREVIEW_PREFIX, PREVIEW_SUFFIX, appContext.cacheDir)
-        tempFile = file
-        try {
-            FileOutputStream(file).use { it.write(audio.bytes) }
+        // El endpoint binario ya dejó el MP3 en cacheDir: MediaPlayer lo abre directamente y no se
+        // vuelve a copiar al heap. El camino base64 legado sigue escribiendo el buffer recibido.
+        val file = try {
+            val path = audio.filePath
+            if (path != null) {
+                File(path)
+            } else {
+                val created = File.createTempFile(AUDIO_TEMP_PREFIX, PREVIEW_SUFFIX, appContext.cacheDir)
+                FileOutputStream(created).use {
+                    it.write(audio.bytes ?: error("La extracción no contiene audio."))
+                }
+                created
+            }
         } catch (e: Exception) {
-            // El temporal se registra antes de escribirlo, no después: si el write falla (ENOSPC,
-            // IOException) y lo registrásemos al final, el MP3 ya creado no lo referenciaría ningún
-            // campo y por tanto `release()` no podría borrarlo. Quedaría en `cacheDir` hasta el
-            // siguiente arranque, con `sweepStalePreviews` como única salida.
+            // Si el write falla (ENOSPC, IOException) el archivo ya creado no debe quedar huérfano
+            // en cacheDir hasta el siguiente arranque.
             release()
             throw e
         }
+        tempFile = file
         loadedAudio = audio
 
         val mp = MediaPlayer()
