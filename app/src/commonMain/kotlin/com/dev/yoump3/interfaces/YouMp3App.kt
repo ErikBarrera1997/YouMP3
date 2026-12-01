@@ -96,11 +96,13 @@ fun YouMp3App(viewModel: YouMp3ViewModel) {
                     )
                     AppWindow.ConnectionError -> ErrorStatusScreen(
                         viewModel = errorStatusViewModel,
-                        onGoBackToHome = viewModel::onRecheckConnection
+                        onGoBackToHome = viewModel::onRecheckConnection,
+                        onSettingsClick = viewModel::onSettingsFromErrorClick
                     )
                     AppWindow.ServiceError -> ErrorStatusScreen(
                         viewModel = errorStatusViewModel,
-                        onGoBackToHome = viewModel::onDismissServiceError
+                        onGoBackToHome = viewModel::onDismissServiceError,
+                        onSettingsClick = viewModel::onSettingsFromErrorClick
                     )
                     AppWindow.Main -> YouMp3Screen(
                         viewModel = viewModel,
@@ -300,7 +302,7 @@ private fun FindItScreenContent(
 }
 
 @Composable
-private fun SettingsButton(
+internal fun SettingsButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {

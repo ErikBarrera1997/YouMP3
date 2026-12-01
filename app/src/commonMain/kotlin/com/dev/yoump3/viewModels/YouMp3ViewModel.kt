@@ -82,6 +82,7 @@ class YouMp3ViewModel(
     /** La ventana que el usuario ve ahora mismo. El render y [onBackClick] leen de aquí. */
     val activeWindow: AppWindow
         get() = when {
+            state.currentScreen == YouMp3Screen.Settings -> AppWindow.Main
             !state.appReady && state.connectionError == null -> AppWindow.Init
             state.connectionError != null -> AppWindow.ConnectionError
             songInputViewModel.state.serviceError != null -> AppWindow.ServiceError
@@ -116,6 +117,11 @@ class YouMp3ViewModel(
 
     fun onSettingsClick() {
         // El permiso pudo concederse o rechazarse desde el aviso de búsqueda.
+        settingsViewModel.refreshDataUsageConsent()
+        state = state.copy(currentScreen = YouMp3Screen.Settings)
+    }
+
+    fun onSettingsFromErrorClick() {
         settingsViewModel.refreshDataUsageConsent()
         state = state.copy(currentScreen = YouMp3Screen.Settings)
     }

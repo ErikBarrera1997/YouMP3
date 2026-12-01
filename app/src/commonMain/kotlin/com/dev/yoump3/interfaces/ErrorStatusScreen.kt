@@ -91,6 +91,7 @@ private val ArrowForwardIcon = ImageVector.Builder(
 fun ErrorStatusScreen(
     viewModel: ErrorStatusViewModel,
     onGoBackToHome: () -> Unit,
+    onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -98,7 +99,10 @@ fun ErrorStatusScreen(
             .fillMaxSize()
             .background(AppBackground)
     ) {
-        ErrorStatusTopBar(onBackClick = onGoBackToHome)
+        ErrorStatusTopBar(
+            onBackClick = onGoBackToHome,
+            onSettingsClick = onSettingsClick
+        )
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -157,7 +161,10 @@ fun ErrorStatusScreen(
 }
 
 @Composable
-private fun ErrorStatusTopBar(onBackClick: () -> Unit) {
+private fun ErrorStatusTopBar(
+    onBackClick: () -> Unit,
+    onSettingsClick: () -> Unit
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -181,7 +188,10 @@ private fun ErrorStatusTopBar(onBackClick: () -> Unit) {
             )
         }
         Spacer(Modifier.weight(1f))
-        Spacer(Modifier.width(40.dp))
+        SettingsButton(
+            onClick = onSettingsClick,
+            modifier = Modifier.size(40.dp)
+        )
     }
 }
 
